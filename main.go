@@ -13,7 +13,6 @@ import (
     "github.com/joho/godotenv"
     "github.com/segmentio/kafka-go"
     "github.com/segmentio/kafka-go/sasl/scram"
-    "github.com/aws/aws-sdk-go/aws/awserr"
     "io/ioutil"
     "log"
     "os"
@@ -94,7 +93,7 @@ type InfoDataForKafka struct {
 }
 
 // processData handles the common logic for processing InfoData, whether it comes from a single object or an array.
-func processData(infoData InfoDataFromRust, ctx *fiber.Ctx) error {
+func processData(infoData InfoDataFromRust, ctx *fiber.Ctx, wasabi *wasabiUploadClient) error {
     // ✅ USE: UIDs already provided by Rust desktop app
     // Rust sends: screenshot_uid (WebP format) and thumbnail_uid (JPEG format)
     // No need to generate new UIDs - use the ones from Rust
@@ -105,14 +104,14 @@ func processData(infoData InfoDataFromRust, ctx *fiber.Ctx) error {
     log.Printf("🖼️  JPEG UID: %s", infoData.ThumbnailUID)
 
     // Upload WebP screenshot (full-size for list & detail views)
-    err := uploadWebPToWasabi(infoData, ctx)
+    err := uploadWebPToWasabi(infoData, wasabi)
     if err != nil {
         log.Printf("❌ Failed to upload WebP to Wasabi: %v", err)
         return fmt.Errorf("failed to upload WebP to Wasabi: %v", err)
     }
 
     // Upload JPEG thumbnail (for fallback/download)
-    err = uploadJPEGThumbnailToWasabi(infoData, ctx)
+    err = uploadJPEGThumbnailToWasabi(infoData, wasabi)
     if err != nil {
         log.Printf("❌ Failed to upload JPEG thumbnail to Wasabi: %v", err)
         return fmt.Errorf("failed to upload JPEG thumbnail to Wasabi: %v", err)
@@ -168,12 +167,18 @@ func main() {
     app.Post("/produce", func(ctx *fiber.Ctx) error {
 		body := ctx.Body()
 
+        wasabi, err := newWasabiUploadClient()
+        if err != nil {
+            log.Printf("Failed to connect to Wasabi: %v", err)
+            return ctx.Status(fiber.StatusInternalServerError).SendString("Failed to connect to Wasabi: " + err.Error())
+        }
+
         // Try to unmarshal the body into a single InfoData struct
         var singleInfoData InfoDataFromRust
-        if err := json.Unmarshal(body, &singleInfoData); err == nil {
+        if err := json.Unmarshal(body, &singleInfoData); err == nil && singleInfoData.ActivityUUID != "" {
             // Handle single object
             log.Printf("Processing single InfoData object")
-            if err := processData(singleInfoData,ctx); err != nil {
+            if err := processData(singleInfoData, ctx, wasabi); err != nil {
                 log.Println("Error processing InfoData:", err)
                 return ctx.Status(fiber.StatusInternalServerError).SendString(err.Error())
             }
@@ -182,12 +187,12 @@ func main() {
 
         // Try to unmarshal the body into a slice of InfoData structs
         var multipleInfoData []InfoDataFromRust
-        if err := json.Unmarshal(body, &multipleInfoData); err == nil {
-            // Handle array of objects
+        if err := json.Unmarshal(body, &multipleInfoData); err == nil && len(multipleInfoData) > 0 {
+            // Handle array of objects — one Wasabi connection for the whole batch
             log.Printf("Processing array of %d InfoData objects", len(multipleInfoData))
             for i, data := range multipleInfoData {
                 log.Printf("Processing object %d of %d", i+1, len(multipleInfoData))
-                if err := processData(data,ctx); err != nil {
+                if err := processData(data, ctx, wasabi); err != nil {
                     log.Println("Error processing InfoData:", err)
                     return ctx.Status(fiber.StatusInternalServerError).SendString(err.Error())
                 }
@@ -239,8 +244,44 @@ func sendToKafka(message []byte, ctx *fiber.Ctx) error {
 	return nil
 }
 
+type wasabiUploadClient struct {
+	s3Client *s3.S3
+	bucket   string
+}
+
+func newWasabiUploadClient() (*wasabiUploadClient, error) {
+	wasabiEndpoint := os.Getenv("S3_ENDPOINT")
+	wasabiAccessKey := os.Getenv("WASABI_ACCESS_KEY")
+	wasabiSecretKey := os.Getenv("WASABI_SECRET_KEY")
+	wasabiBucket := os.Getenv("WASABI_BUCKET_NAME")
+
+	httpClient := &http.Client{
+		Timeout: 10 * time.Second,
+	}
+
+	awsConfig := &aws.Config{
+		Region:           aws.String("us-west-1"),
+		Credentials:      credentials.NewStaticCredentials(wasabiAccessKey, wasabiSecretKey, ""),
+		Endpoint:         aws.String(wasabiEndpoint),
+		DisableSSL:       aws.Bool(true),
+		S3ForcePathStyle: aws.Bool(true),
+		HTTPClient:       httpClient,
+	}
+
+	sess, err := session.NewSession(awsConfig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create AWS session: %v", err)
+	}
+
+	log.Println("Connected to Wasabi (session reused for request batch).")
+	return &wasabiUploadClient{
+		s3Client: s3.New(sess),
+		bucket:   wasabiBucket,
+	}, nil
+}
+
 // NEW: Upload WebP screenshot to Wasabi
-func uploadWebPToWasabi(infoData InfoDataFromRust, ctx *fiber.Ctx) error {
+func uploadWebPToWasabi(infoData InfoDataFromRust, wasabi *wasabiUploadClient) error {
     decodedScreenshot, err := base64.StdEncoding.DecodeString(infoData.ScreenshotWebP)
 
     log.Printf("Size of image being uploaded: %d bytes", len(decodedScreenshot))
@@ -263,59 +304,8 @@ func uploadWebPToWasabi(infoData InfoDataFromRust, ctx *fiber.Ctx) error {
     screenshotObjectKey := infoData.ScreenshotUID  // Use the mapped WebP UID
     log.Printf("infoData - ActivityUUID: %s, UserUID: %s, OrganizationID: %s", infoData.ActivityUUID, infoData.UserUID, infoData.OrganizationID)
 
-	wasabiEndpoint := os.Getenv("S3_ENDPOINT")
-	wasabiAccessKey := os.Getenv("WASABI_ACCESS_KEY")
-	wasabiSecretKey := os.Getenv("WASABI_SECRET_KEY")
-	wasabiBucket := os.Getenv("WASABI_BUCKET_NAME")
-
-
-	log.Println("Connecting to Wasabi...")
-
-	// Customize the HTTP client for AWS session with a timeout
-    httpClient := &http.Client{
-        Timeout: 10 * time.Second, // Set the desired timeout duration here
-    }
-
-	awsConfig := &aws.Config{
-        Region:           aws.String("us-west-1"), // Make sure to use the correct region
-        Credentials:      credentials.NewStaticCredentials(wasabiAccessKey, wasabiSecretKey, ""),
-        Endpoint:         aws.String(wasabiEndpoint),
-        DisableSSL:       aws.Bool(true),
-        S3ForcePathStyle: aws.Bool(true),
-        HTTPClient:       httpClient, // Use the custom HTTP client with timeout
-    }
-
-	 // Create a new AWS session using the customized awsConfig
-	 sess, err := session.NewSession(awsConfig)
-	 if err != nil {
-		 return ctx.Status(fiber.StatusInternalServerError).SendString("Failed to create AWS session: " + err.Error())
-	 }
-
-	// Create an S3 client
-	s3Client := s3.New(sess)
-
-	log.Println("Connected to Wasabi.")
-
-	// Create a bucket if it doesn't exist
-	_, err = s3Client.CreateBucket(&s3.CreateBucketInput{
-		Bucket: aws.String(wasabiBucket),
-	})
-	log.Println("Image uploading to wasabi.....")
-
-    if err != nil {
-        if awsErr, ok := err.(awserr.Error); ok {
-            // Prints out the AWS error code and message
-            log.Printf("AWS Error: %s - %s", awsErr.Code(), awsErr.Message())
-            if reqErr, ok := err.(awserr.RequestFailure); ok {
-                // A RequestFailure is an AWS error with additional information like status code
-                log.Printf("Request Error: Code - %d, Request ID - %s", reqErr.StatusCode(), reqErr.RequestID())
-            }
-        } else {
-            // Generic error handling
-            log.Printf("Error: %s", err.Error())
-        }
-        return fmt.Errorf("failed to upload screenshot to Wasabi: %v", err)
-    }
+	s3Client := wasabi.s3Client
+	wasabiBucket := wasabi.bucket
 
 	log.Println("📤 WebP upload started...")
 	
@@ -330,7 +320,7 @@ func uploadWebPToWasabi(infoData InfoDataFromRust, ctx *fiber.Ctx) error {
 	
 	if err != nil {
         log.Printf("❌ Error uploading WebP to Wasabi: %v", err)
-        return ctx.Status(fiber.StatusInternalServerError).SendString("Failed to upload WebP to Wasabi: " + err.Error())
+        return fmt.Errorf("failed to upload WebP to Wasabi: %v", err)
     }
     log.Printf("✅ WebP uploaded successfully: %s (%d bytes)", screenshotObjectKey, len(decodedScreenshot))
 
@@ -338,7 +328,7 @@ func uploadWebPToWasabi(infoData InfoDataFromRust, ctx *fiber.Ctx) error {
 }
 
 // NEW: Upload JPEG thumbnail to Wasabi
-func uploadJPEGThumbnailToWasabi(infoData InfoDataFromRust, ctx *fiber.Ctx) error {
+func uploadJPEGThumbnailToWasabi(infoData InfoDataFromRust, wasabi *wasabiUploadClient) error {
     decodedThumbnail, err := base64.StdEncoding.DecodeString(infoData.ThumbnailJPEG)
 
     if err != nil {
@@ -362,59 +352,8 @@ func uploadJPEGThumbnailToWasabi(infoData InfoDataFromRust, ctx *fiber.Ctx) erro
 
     thumbnailObjectKey := infoData.ThumbnailUID  // Use the mapped JPEG UID
 
-	wasabiEndpoint := os.Getenv("S3_ENDPOINT")
-	wasabiAccessKey := os.Getenv("WASABI_ACCESS_KEY")
-	wasabiSecretKey := os.Getenv("WASABI_SECRET_KEY")
-	wasabiBucket := os.Getenv("WASABI_BUCKET_NAME")
-
-    log.Println("Connecting to Wasabi...")
-
-	// Customize the HTTP client for AWS session with a timeout
-    httpClient := &http.Client{
-        Timeout: 10 * time.Second, // Set the desired timeout duration here
-    }
-
-	awsConfig := &aws.Config{
-        Region:           aws.String("us-west-1"), // Make sure to use the correct region
-        Credentials:      credentials.NewStaticCredentials(wasabiAccessKey, wasabiSecretKey, ""),
-        Endpoint:         aws.String(wasabiEndpoint),
-        DisableSSL:       aws.Bool(true),
-        S3ForcePathStyle: aws.Bool(true),
-        HTTPClient:       httpClient, 
-    }
-
-     // Create a new AWS session using the customized awsConfig
-	 sess, err := session.NewSession(awsConfig)
-	 if err != nil {
-		 return ctx.Status(fiber.StatusInternalServerError).SendString("Failed to create AWS session: " + err.Error())
-	 }
-    
-     //created a client for thumbnail uploading
-     s3Client := s3.New(sess)
-
-    log.Println("Connected to Wasabi.")
-
-	// Create a bucket if it doesn't exist
-	_, err = s3Client.CreateBucket(&s3.CreateBucketInput{
-		Bucket: aws.String(wasabiBucket),
-	})
-
-	log.Println("thumbnail uploading to wasabi.....")
-
-    if err != nil {
-        if awsErr, ok := err.(awserr.Error); ok {
-            // Prints out the AWS error code and message
-            log.Printf("AWS Error: %s - %s", awsErr.Code(), awsErr.Message())
-            if reqErr, ok := err.(awserr.RequestFailure); ok {
-                // A RequestFailure is an AWS error with additional information like status code
-                log.Printf("Request Error: Code - %d, Request ID - %s", reqErr.StatusCode(), reqErr.RequestID())
-            }
-        } else {
-            // Generic error handling
-            log.Printf("Error: %s", err.Error())
-        }
-        return fmt.Errorf("failed to upload screenshot to Wasabi: %v", err)
-    }
+	s3Client := wasabi.s3Client
+	wasabiBucket := wasabi.bucket
 
     log.Println("📤 JPEG thumbnail upload started...")
 	
@@ -429,7 +368,7 @@ func uploadJPEGThumbnailToWasabi(infoData InfoDataFromRust, ctx *fiber.Ctx) erro
 
     if err != nil {
         log.Printf("❌ Error uploading JPEG thumbnail to Wasabi: %v", err)
-        return ctx.Status(fiber.StatusInternalServerError).SendString("Failed to upload JPEG thumbnail to Wasabi: " + err.Error())
+        return fmt.Errorf("failed to upload JPEG thumbnail to Wasabi: %v", err)
     }
     
     log.Printf("✅ JPEG thumbnail uploaded successfully: %s (%d bytes)", thumbnailObjectKey, len(decodedThumbnail))
